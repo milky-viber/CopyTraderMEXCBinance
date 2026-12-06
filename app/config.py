@@ -29,8 +29,13 @@ class CopierConfig(BaseModel):
     max_order_usdt: float = Field(default=500.0, ge=0.0)
     leverage: int = Field(default=5, ge=1, le=125)
 
+    # Telegram notifications (optional)
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
     # Polling & filtering
-    poll_interval_ms: int = Field(default=1000, ge=300, le=30000)
+    poll_interval_ms: int = Field(default=600, ge=300, le=30000)
     watch_symbols: List[str] = Field(default_factory=list)
     ignore_symbols: List[str] = Field(default_factory=list)
     symbol_map: Dict[str, str] = Field(
@@ -83,13 +88,16 @@ def config_for_ui(cfg: CopierConfig) -> dict:
     data["mexc_api_secret_masked"] = mask_secret(cfg.mexc_api_secret)
     data["binance_api_key_masked"] = mask_secret(cfg.binance_api_key)
     data["binance_api_secret_masked"] = mask_secret(cfg.binance_api_secret)
+    data["telegram_bot_token_masked"] = mask_secret(cfg.telegram_bot_token)
     data["has_mexc_keys"] = bool(cfg.mexc_api_key and cfg.mexc_api_secret)
     data["has_binance_keys"] = bool(cfg.binance_api_key and cfg.binance_api_secret)
+    data["has_telegram"] = bool(cfg.telegram_bot_token and cfg.telegram_chat_id)
     # Do not leak raw secrets to browser
     data["mexc_api_key"] = ""
     data["mexc_api_secret"] = ""
     data["binance_api_key"] = ""
     data["binance_api_secret"] = ""
+    data["telegram_bot_token"] = ""
     return data
 
 
@@ -100,6 +108,7 @@ def merge_ui_config(existing: CopierConfig, incoming: dict) -> CopierConfig:
         "mexc_api_secret",
         "binance_api_key",
         "binance_api_secret",
+        "telegram_bot_token",
     }
     for key, val in incoming.items():
         if key not in merged:

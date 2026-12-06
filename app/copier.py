@@ -6,6 +6,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
+import aiohttp
 import ccxt.async_support as ccxt
 
 from app.config import CopierConfig, load_config
@@ -27,7 +28,8 @@ class TradeCopier:
         self._leverage_set: Set[str] = set()
 
         self._spot_balance_snapshot: Dict[str, float] = {}
-        self._futures_pos_snapshot: Dict[str, Tuple[str, float]] = {}
+        # {mexc_symbol: (side ['long'|'short'], base_qty, mark_or_entry_price)}
+        self._futures_pos_snapshot: Dict[str, Tuple[str, float, float]] = {}
 
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=250)
         self._subscribers: Set[asyncio.Queue] = set()
@@ -91,6 +93,44 @@ class TradeCopier:
             ),
         }
 
+    # ---------- Telegram notifications ----------
+
+    async def _send_telegram(self, text: str, force: bool = False) -> Tuple[bool, str]:
+        cfg = self.config
+        if not force and not cfg.telegram_enabled:
+            return False, "Telegram notifications disabled"
+        if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+            return False, "Telegram Bot Token or Chat ID is missing"
+        url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
+        payload = {
+            "chat_id": cfg.telegram_chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url, json=payload, timeout=aiohttp.ClientTimeout(total=8)
+                ) as resp:
+                    if resp.status == 200:
+                        return True, "Sent"
+                    body = await resp.text()
+                    return False, f"HTTP {resp.status}: {body[:160]}"
+        except Exception as exc:
+            return False, str(exc)
+
+    def _fire_telegram(self, text: str) -> None:
+        if self.config.telegram_enabled and self.config.telegram_bot_token and self.config.telegram_chat_id:
+            asyncio.create_task(self._send_telegram(text))
+
+    async def test_telegram(self) -> Dict[str, Any]:
+        ok, detail = await self._send_telegram(
+            "<b>MEXC → Binance Copy Trader</b>\n✅ Telegram notifications are connected!",
+            force=True,
+        )
+        return {"ok": ok, "message": detail}
+
     # ---------- Exchange factory ----------
 
     def _build_exchanges(
@@ -146,7 +186,6 @@ class TradeCopier:
         }
         mexc, binance = self._build_exchanges(cfg)
         try:
-            # Test MEXC
             if not cfg.mexc_api_key or not cfg.mexc_api_secret:
                 result["mexc"]["error"] = "MEXC API keys are not set."
             else:
@@ -168,7 +207,6 @@ class TradeCopier:
                 except Exception as exc:
                     result["mexc"]["error"] = str(exc)
 
-            # Test Binance
             if not cfg.binance_api_key or not cfg.binance_api_secret:
                 result["binance"]["error"] = "Binance API keys are not set."
             else:
@@ -222,12 +260,13 @@ class TradeCopier:
         self._futures_pos_snapshot.clear()
 
         self._task = asyncio.create_task(self._run_loop())
-        mode_label = "DRY RUN (Simulation)" if self.config.dry_run else "LIVE TRADING"
-        self.log(
-            "INFO",
+        mode_label = "DRY RUN" if self.config.dry_run else "LIVE"
+        msg = (
             f"Started copier | Market: {self.config.market_type.upper()} | "
-            f"Direction: {self.config.copy_direction.upper()} | Mode: {mode_label}",
+            f"Direction: {self.config.copy_direction.upper()} | Mode: {mode_label}"
         )
+        self.log("INFO", msg)
+        self._fire_telegram(f"🚀 <b>Copier Started</b>\n{msg}")
         self._broadcast("status", self.get_status())
         return {"ok": True, "message": "Copier started."}
 
@@ -246,6 +285,7 @@ class TradeCopier:
         self._mexc = None
         self._binance = None
         self.log("WARN", "Copier stopped by user.")
+        self._fire_telegram("🛑 <b>Copier Stopped</b>")
         self._broadcast("status", self.get_status())
         return {"ok": True, "message": "Copier stopped."}
 
@@ -259,7 +299,11 @@ class TradeCopier:
             await self._binance.load_markets()
             self.log("INFO", "Markets loaded. Taking initial account snapshot...")
             await self._take_initial_snapshot()
-            self.log("INFO", "Listening for new MEXC trades...")
+            self.log(
+                "INFO",
+                f"Listening for new MEXC {self.config.market_type.upper()} activity "
+                f"(interval {self.config.poll_interval_ms}ms)...",
+            )
 
             while self.running:
                 try:
@@ -283,11 +327,35 @@ class TradeCopier:
             self.last_error = str(exc)
             self.running = False
             self.log("ERROR", f"Fatal copier error: {exc}")
+            self._fire_telegram(f"❌ <b>Fatal Copier Error</b>\n{exc}")
             self._broadcast("status", self.get_status())
         finally:
             await self._close_exchanges(self._mexc, self._binance)
             self._mexc = None
             self._binance = None
+
+    def _mexc_contract_size(self, sym: str) -> float:
+        if self._mexc and self._mexc.markets and sym in self._mexc.markets:
+            cs = self._mexc.markets[sym].get("contractSize")
+            if cs:
+                return float(cs)
+        return 1.0
+
+    def _extract_futures_positions(
+        self, positions: List[Dict[str, Any]]
+    ) -> Dict[str, Tuple[str, float, float]]:
+        out: Dict[str, Tuple[str, float, float]] = {}
+        for pos in positions:
+            contracts = abs(float(pos.get("contracts") or 0.0))
+            sym = str(pos.get("symbol") or "")
+            side = str(pos.get("side") or "").lower()
+            if contracts <= 0 or not sym or side not in ("long", "short"):
+                continue
+            cs = float(pos.get("contractSize") or self._mexc_contract_size(sym))
+            base_qty = contracts * cs
+            price = float(pos.get("markPrice") or pos.get("entryPrice") or 0.0)
+            out[sym] = (side, base_qty, price)
+        return out
 
     async def _take_initial_snapshot(self) -> None:
         assert self._mexc is not None
@@ -306,12 +374,13 @@ class TradeCopier:
             usdt = float((bal.get("USDT") or {}).get("total") or 0.0)
             self._balances["mexc_usdt"] = round(usdt, 2)
             positions = await self._mexc.fetch_positions()
-            for pos in positions:
-                contracts = float(pos.get("contracts") or 0.0)
-                if contracts > 0:
-                    sym = pos.get("symbol") or ""
-                    side = (pos.get("side") or "").lower()
-                    self._futures_pos_snapshot[sym] = (side, contracts)
+            self._futures_pos_snapshot = self._extract_futures_positions(positions)
+            if self._futures_pos_snapshot:
+                self.log(
+                    "INFO",
+                    f"Existing MEXC futures positions ignored until changed: "
+                    f"{list(self._futures_pos_snapshot.keys())}",
+                )
 
     def _normalize_watch_symbol(self, raw: str) -> str:
         s = raw.strip().upper().replace("-", "/")
@@ -332,7 +401,6 @@ class TradeCopier:
             for s in self.config.watch_symbols:
                 symbols_to_check.add(self._normalize_watch_symbol(s))
         else:
-            # Auto-detect traded symbols via balance changes
             bal = await self._mexc.fetch_balance()
             totals = bal.get("total") or {}
             current: Dict[str, float] = {
@@ -361,41 +429,124 @@ class TradeCopier:
                 await self._handle_mexc_trade(tr)
 
     async def _poll_futures(self) -> None:
+        """
+        Position-delta mirror for MEXC Futures:
+        Detects opens, adds, partial closes, full closes, and flips directly from
+        fetch_positions() with contractSize conversion for ~1s execution speed.
+        """
         assert self._mexc is not None
-        symbols_to_check: Set[str] = set()
-
-        if self.config.watch_symbols:
-            for s in self.config.watch_symbols:
-                symbols_to_check.add(self._normalize_watch_symbol(s))
+        watch_set = (
+            {self._normalize_watch_symbol(s) for s in self.config.watch_symbols}
+            if self.config.watch_symbols
+            else set()
+        )
 
         positions = await self._mexc.fetch_positions()
-        current_pos: Dict[str, Tuple[str, float]] = {}
-        for pos in positions:
-            contracts = float(pos.get("contracts") or 0.0)
-            sym = pos.get("symbol") or ""
-            side = (pos.get("side") or "").lower()
-            if contracts > 0 and sym:
-                current_pos[sym] = (side, contracts)
-
+        current_pos = self._extract_futures_positions(positions)
         all_syms = set(current_pos.keys()) | set(self._futures_pos_snapshot.keys())
-        changed_syms: List[str] = []
+
         for sym in all_syms:
-            if current_pos.get(sym) != self._futures_pos_snapshot.get(sym):
-                changed_syms.append(sym)
-                if not self.config.watch_symbols:
-                    symbols_to_check.add(sym)
+            if watch_set and sym not in watch_set:
+                continue
+
+            prev = self._futures_pos_snapshot.get(sym)
+            curr = current_pos.get(sym)
+            if prev == curr:
+                continue
+
+            detected_at = time.perf_counter()
+            event_id = f"POS-{sym}-{int(time.time() * 1000)}"
+
+            # Case 1: New position opened
+            if prev is None and curr is not None:
+                c_side, c_qty, c_price = curr
+                order_side = "buy" if c_side == "long" else "sell"
+                await self._execute_copy(
+                    mexc_trade_id=event_id,
+                    mexc_symbol=sym,
+                    mexc_side=order_side,
+                    mexc_qty=c_qty,
+                    mexc_price=c_price,
+                    detected_at=detected_at,
+                    action_label=f"OPEN {c_side.upper()}",
+                )
+
+            # Case 2: Position fully closed
+            elif prev is not None and curr is None:
+                p_side, p_qty, p_price = prev
+                close_side = "sell" if p_side == "long" else "buy"
+                await self._execute_copy(
+                    mexc_trade_id=event_id,
+                    mexc_symbol=sym,
+                    mexc_side=close_side,
+                    mexc_qty=p_qty,
+                    mexc_price=p_price,
+                    detected_at=detected_at,
+                    reduce_only=True,
+                    full_close=True,
+                    action_label=f"CLOSE {p_side.upper()}",
+                )
+
+            # Case 3: Both exist
+            elif prev is not None and curr is not None:
+                p_side, p_qty, p_price = prev
+                c_side, c_qty, c_price = curr
+
+                if p_side == c_side:
+                    delta = c_qty - p_qty
+                    if abs(delta) <= 1e-10:
+                        continue
+                    if delta > 0:
+                        # Added to position
+                        order_side = "buy" if c_side == "long" else "sell"
+                        await self._execute_copy(
+                            mexc_trade_id=event_id,
+                            mexc_symbol=sym,
+                            mexc_side=order_side,
+                            mexc_qty=delta,
+                            mexc_price=c_price or p_price,
+                            detected_at=detected_at,
+                            action_label=f"ADD {c_side.upper()}",
+                        )
+                    else:
+                        # Partially closed
+                        close_side = "sell" if c_side == "long" else "buy"
+                        await self._execute_copy(
+                            mexc_trade_id=event_id,
+                            mexc_symbol=sym,
+                            mexc_side=close_side,
+                            mexc_qty=abs(delta),
+                            mexc_price=c_price or p_price,
+                            detected_at=detected_at,
+                            reduce_only=True,
+                            action_label=f"PARTIAL CLOSE {c_side.upper()}",
+                        )
+                else:
+                    # Flipped direction (e.g. LONG -> SHORT)
+                    close_side = "sell" if p_side == "long" else "buy"
+                    await self._execute_copy(
+                        mexc_trade_id=f"{event_id}-CLOSE",
+                        mexc_symbol=sym,
+                        mexc_side=close_side,
+                        mexc_qty=p_qty,
+                        mexc_price=c_price or p_price,
+                        detected_at=detected_at,
+                        reduce_only=True,
+                        full_close=True,
+                        action_label=f"FLIP CLOSE {p_side.upper()}",
+                    )
+                    open_side = "buy" if c_side == "long" else "sell"
+                    await self._execute_copy(
+                        mexc_trade_id=f"{event_id}-OPEN",
+                        mexc_symbol=sym,
+                        mexc_side=open_side,
+                        mexc_qty=c_qty,
+                        mexc_price=c_price or p_price,
+                        detected_at=time.perf_counter(),
+                        action_label=f"FLIP OPEN {c_side.upper()}",
+                    )
 
         self._futures_pos_snapshot = current_pos
-
-        for sym in symbols_to_check:
-            try:
-                trades = await self._mexc.fetch_my_trades(
-                    sym, since=self.started_at_ms - 2000, limit=20
-                )
-                for tr in trades:
-                    await self._handle_mexc_trade(tr)
-            except Exception as exc:
-                self.log("WARN", f"fetch_my_trades({sym}) failed: {exc}")
 
     # ---------- Trade processing & execution ----------
 
@@ -420,6 +571,7 @@ class TradeCopier:
             mexc_qty=qty,
             mexc_price=price,
             detected_at=time.perf_counter(),
+            action_label="SPOT",
         )
 
     def _map_to_binance_symbol(
@@ -445,7 +597,6 @@ class TradeCopier:
         if candidate in binance_markets:
             return candidate, qty_divisor
 
-        # Auto-fallback for meme tokens like PEPE -> 1000PEPE on Binance Futures
         base, _, quote = clean.partition("/")
         if self.config.market_type == "futures" and not base.startswith("1000"):
             alt = _fmt(f"1000{base}/{quote}")
@@ -453,6 +604,20 @@ class TradeCopier:
                 return alt, 1000.0
 
         return None, 1.0
+
+    async def _get_binance_open_qty(self, binance_symbol: str) -> float:
+        if not self._binance or self.config.market_type != "futures":
+            return 0.0
+        try:
+            positions = await self._binance.fetch_positions([binance_symbol])
+            for p in positions:
+                contracts = abs(float(p.get("contracts") or 0.0))
+                if contracts > 0:
+                    cs = float(p.get("contractSize") or 1.0)
+                    return contracts * cs
+        except Exception:
+            pass
+        return 0.0
 
     async def _execute_copy(
         self,
@@ -463,6 +628,9 @@ class TradeCopier:
         mexc_qty: float,
         mexc_price: float,
         detected_at: float,
+        reduce_only: bool = False,
+        full_close: bool = False,
+        action_label: str = "",
         force_simulate: bool = False,
     ) -> Dict[str, Any]:
         cfg = self.config
@@ -503,7 +671,6 @@ class TradeCopier:
             self._broadcast("trade", rec)
             return rec
 
-        # Direction: same or hedge
         if cfg.copy_direction == "hedge":
             binance_side = "sell" if mexc_side == "buy" else "buy"
         else:
@@ -513,7 +680,8 @@ class TradeCopier:
         est_price = mexc_price * qty_divisor
         notional = target_qty * est_price
 
-        if notional < cfg.min_order_usdt:
+        # Never skip a full close due to min_order_usdt
+        if not reduce_only and est_price > 0 and notional < cfg.min_order_usdt:
             rec = self.storage.record_trade(
                 mexc_trade_id=mexc_trade_id,
                 market_type=cfg.market_type,
@@ -521,7 +689,7 @@ class TradeCopier:
                 mexc_side=mexc_side,
                 mexc_qty=mexc_qty,
                 mexc_price=mexc_price,
-                binance_symbol=binance_symbol,
+                binance_symbol=binance_symbol.split(":")[0],
                 binance_side=binance_side,
                 binance_qty=target_qty,
                 status="SKIPPED",
@@ -531,10 +699,12 @@ class TradeCopier:
             self._broadcast("trade", rec)
             return rec
 
-        note = ""
-        if cfg.max_order_usdt > 0 and notional > cfg.max_order_usdt and est_price > 0:
+        note_parts = [action_label] if action_label else []
+        if not reduce_only and cfg.max_order_usdt > 0 and notional > cfg.max_order_usdt and est_price > 0:
             target_qty = cfg.max_order_usdt / est_price
-            note = f"Capped to max ${cfg.max_order_usdt:.2f}"
+            note_parts.append(f"Capped to ${cfg.max_order_usdt:.0f}")
+        if reduce_only:
+            note_parts.append("reduceOnly")
 
         is_dry = cfg.dry_run or force_simulate
 
@@ -548,13 +718,14 @@ class TradeCopier:
                 except Exception:
                     pass
             latency_ms = int((time.perf_counter() - detected_at) * 1000)
+            note = " · ".join(note_parts) if note_parts else "Dry run simulation"
             rec = self.storage.record_trade(
                 mexc_trade_id=mexc_trade_id,
                 market_type=cfg.market_type,
                 mexc_symbol=clean_sym,
                 mexc_side=mexc_side,
-                mexc_qty=mexc_qty,
-                mexc_price=mexc_price,
+                mexc_qty=round(mexc_qty, 6),
+                mexc_price=round(mexc_price, 6),
                 binance_symbol=binance_symbol.split(":")[0],
                 binance_side=binance_side,
                 binance_qty=round(target_qty, 6),
@@ -562,13 +733,19 @@ class TradeCopier:
                 binance_order_id=f"DRY-{int(time.time() * 1000)}",
                 status="SIMULATED",
                 latency_ms=latency_ms,
-                note=note or "Dry run simulation",
+                note=note,
             )
             self.log(
                 "INFO",
-                f"[DRY RUN] {clean_sym} {mexc_side.upper()} {mexc_qty} -> "
+                f"[DRY RUN] {note} | {clean_sym} {mexc_side.upper()} {round(mexc_qty, 6)} -> "
                 f"Binance {binance_symbol.split(':')[0]} {binance_side.upper()} "
                 f"{round(target_qty, 6)} @ ~{round(sim_price, 6)} ({latency_ms}ms)",
+            )
+            self._fire_telegram(
+                f"🧪 <b>DRY RUN · {note}</b>\n"
+                f"Pair: <code>{binance_symbol.split(':')[0]}</code>\n"
+                f"Binance: <b>{binance_side.upper()}</b> {round(target_qty, 6)} @ ~{round(sim_price, 6)}\n"
+                f"Latency: {latency_ms} ms"
             )
             self._broadcast("trade", rec)
             self._broadcast("status", self.get_status())
@@ -577,29 +754,39 @@ class TradeCopier:
         # LIVE execution on Binance
         assert self._binance is not None
         try:
-            if cfg.market_type == "futures" and binance_symbol not in self._leverage_set:
-                try:
-                    await self._binance.set_leverage(cfg.leverage, binance_symbol)
-                    self._leverage_set.add(binance_symbol)
-                except Exception as lev_exc:
-                    self.log("WARN", f"Could not set leverage for {binance_symbol}: {lev_exc}")
+            if cfg.market_type == "futures":
+                if full_close:
+                    open_qty = await self._get_binance_open_qty(binance_symbol)
+                    if open_qty > 0:
+                        target_qty = open_qty
+                elif binance_symbol not in self._leverage_set:
+                    try:
+                        await self._binance.set_leverage(cfg.leverage, binance_symbol)
+                        self._leverage_set.add(binance_symbol)
+                    except Exception as lev_exc:
+                        self.log("WARN", f"Could not set leverage for {binance_symbol}: {lev_exc}")
 
             precise_qty = float(self._binance.amount_to_precision(binance_symbol, target_qty))
+            params: Dict[str, Any] = {}
+            if cfg.market_type == "futures" and reduce_only:
+                params["reduceOnly"] = True
+
             order = await self._binance.create_market_order(
-                binance_symbol, binance_side, precise_qty
+                binance_symbol, binance_side, precise_qty, params=params
             )
             latency_ms = int((time.perf_counter() - detected_at) * 1000)
             fill_price = float(order.get("average") or order.get("price") or est_price)
             filled_qty = float(order.get("filled") or precise_qty)
             order_id = str(order.get("id") or "")
+            note = " · ".join(note_parts) if note_parts else "Copied live"
 
             rec = self.storage.record_trade(
                 mexc_trade_id=mexc_trade_id,
                 market_type=cfg.market_type,
                 mexc_symbol=clean_sym,
                 mexc_side=mexc_side,
-                mexc_qty=mexc_qty,
-                mexc_price=mexc_price,
+                mexc_qty=round(mexc_qty, 6),
+                mexc_price=round(mexc_price, 6),
                 binance_symbol=binance_symbol.split(":")[0],
                 binance_side=binance_side,
                 binance_qty=filled_qty,
@@ -607,13 +794,18 @@ class TradeCopier:
                 binance_order_id=order_id,
                 status="FILLED",
                 latency_ms=latency_ms,
-                note=note or "Copied live",
+                note=note,
             )
             self.log(
                 "INFO",
-                f"[LIVE] {clean_sym} {mexc_side.upper()} {mexc_qty} -> "
-                f"Binance {binance_symbol.split(':')[0]} {binance_side.upper()} "
-                f"{filled_qty} @ {fill_price} ({latency_ms}ms)",
+                f"[LIVE] {note} | {clean_sym} -> Binance {binance_symbol.split(':')[0]} "
+                f"{binance_side.upper()} {filled_qty} @ {fill_price} ({latency_ms}ms)",
+            )
+            self._fire_telegram(
+                f"✅ <b>LIVE · {note}</b>\n"
+                f"Pair: <code>{binance_symbol.split(':')[0]}</code>\n"
+                f"Binance: <b>{binance_side.upper()}</b> {filled_qty} @ {fill_price}\n"
+                f"Latency: {latency_ms} ms"
             )
             self._broadcast("trade", rec)
             self._broadcast("status", self.get_status())
@@ -625,8 +817,8 @@ class TradeCopier:
                 market_type=cfg.market_type,
                 mexc_symbol=clean_sym,
                 mexc_side=mexc_side,
-                mexc_qty=mexc_qty,
-                mexc_price=mexc_price,
+                mexc_qty=round(mexc_qty, 6),
+                mexc_price=round(mexc_price, 6),
                 binance_symbol=binance_symbol.split(":")[0],
                 binance_side=binance_side,
                 binance_qty=round(target_qty, 6),
@@ -635,6 +827,9 @@ class TradeCopier:
                 note=str(exc)[:240],
             )
             self.log("ERROR", f"Binance order failed for {binance_symbol}: {exc}")
+            self._fire_telegram(
+                f"⚠️ <b>Order Failed</b>\nPair: <code>{binance_symbol.split(':')[0]}</code>\nError: {str(exc)[:180]}"
+            )
             self._broadcast("trade", rec)
             self._broadcast("status", self.get_status())
             return rec
@@ -650,5 +845,6 @@ class TradeCopier:
             mexc_qty=qty,
             mexc_price=price,
             detected_at=time.perf_counter(),
+            action_label="TEST TRADE",
             force_simulate=True,
         )

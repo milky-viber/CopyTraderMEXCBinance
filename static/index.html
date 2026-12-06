@@ -7,6 +7,20 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <!-- Login Overlay (shown when DASHBOARD_PASSWORD is set on server) -->
+  <div id="loginOverlay" class="login-overlay hidden">
+    <form id="loginForm" class="login-card">
+      <div class="brand-logo" style="margin: 0 auto 12px;">M→B</div>
+      <h2>Copy Trader Login</h2>
+      <p class="subtitle" style="margin-bottom: 16px;">Enter your dashboard password to continue</p>
+      <div class="form-group">
+        <input id="loginPassword" type="password" placeholder="Dashboard password" autocomplete="current-password" required />
+      </div>
+      <div id="loginError" class="alert alert-danger hidden"></div>
+      <button type="submit" class="btn btn-primary" style="width: 100%;">Unlock Dashboard</button>
+    </form>
+  </div>
+
   <div class="app-shell">
     <!-- Header -->
     <header class="topbar">
@@ -24,6 +38,7 @@
           Test Trade
         </button>
         <button id="btnToggle" class="btn btn-primary">Start Copier</button>
+        <button id="btnLogout" class="btn btn-ghost btn-sm hidden">Logout</button>
       </div>
     </header>
 
@@ -197,15 +212,41 @@
           </div>
 
           <div class="form-group">
-            <label for="poll_interval_ms">Check Interval (ms) <span class="hint">(500–2000 recommended)</span></label>
-            <input id="poll_interval_ms" type="number" step="100" min="300" max="30000" value="1000" />
+            <label for="poll_interval_ms">Check Interval (ms) <span class="hint">(500–1000 recommended)</span></label>
+            <input id="poll_interval_ms" type="number" step="100" min="300" max="30000" value="600" />
+          </div>
+        </div>
+
+        <!-- Telegram Notifications -->
+        <div class="panel panel-wide">
+          <div class="panel-header">
+            <h2>3. Telegram Notifications (Optional — Great for Mobile)</h2>
+            <button type="button" id="btnTestTg" class="btn btn-secondary btn-sm">Test Telegram</button>
+          </div>
+
+          <div class="form-group">
+            <label class="toggle-label">
+              <input id="telegram_enabled" type="checkbox" />
+              <span><strong>Enable Telegram Alerts</strong> — get instant phone notifications on every open, close, or error</span>
+            </label>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="telegram_bot_token">Telegram Bot Token <span class="hint">(from @BotFather)</span></label>
+              <input id="telegram_bot_token" type="password" placeholder="123456789:ABC..." autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <label for="telegram_chat_id">Telegram Chat ID <span class="hint">(from @userinfobot)</span></label>
+              <input id="telegram_chat_id" type="text" placeholder="e.g. 123456789" autocomplete="off" />
+            </div>
           </div>
         </div>
 
         <!-- Symbols & Mapping -->
         <div class="panel panel-wide">
           <div class="panel-header">
-            <h2>3. Pairs & Symbol Mapping (Optional)</h2>
+            <h2>4. Pairs & Symbol Mapping (Optional)</h2>
           </div>
 
           <div class="form-row">

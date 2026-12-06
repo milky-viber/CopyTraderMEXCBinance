@@ -1,0 +1,11 @@
+services:
+  copier:
+    build: .
+    container_name: mexc-binance-copier
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

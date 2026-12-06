@@ -142,6 +142,10 @@ async function loadConfig() {
   $("binance_api_key").placeholder = cfg.binance_api_key_masked || "Enter Binance API Key";
   $("binance_api_secret").value = "";
   $("binance_api_secret").placeholder = cfg.binance_api_secret_masked || "Enter Binance API Secret";
+  $("telegram_bot_token").value = "";
+  $("telegram_bot_token").placeholder = cfg.telegram_bot_token_masked || "123456789:ABC...";
+  $("telegram_chat_id").value = cfg.telegram_chat_id || "";
+  $("telegram_enabled").checked = Boolean(cfg.telegram_enabled);
 
   $("market_type").value = cfg.market_type;
   $("copy_direction").value = cfg.copy_direction;
@@ -182,6 +186,9 @@ $("settingsForm").addEventListener("submit", async (e) => {
       mexc_api_secret: $("mexc_api_secret").value.trim(),
       binance_api_key: $("binance_api_key").value.trim(),
       binance_api_secret: $("binance_api_secret").value.trim(),
+      telegram_enabled: $("telegram_enabled").checked,
+      telegram_bot_token: $("telegram_bot_token").value.trim(),
+      telegram_chat_id: $("telegram_chat_id").value.trim(),
       market_type: $("market_type").value,
       copy_direction: $("copy_direction").value,
       dry_run: $("dry_run").checked,
@@ -264,10 +271,51 @@ $("btnClearTrades").addEventListener("click", async () => {
   showToast("Trade history cleared.", "ok");
 });
 
+$("btnTestTg").addEventListener("click", async () => {
+  const btn = $("btnTestTg");
+  btn.disabled = true;
+  btn.textContent = "Sending...";
+  try {
+    await api("/api/test-telegram", { method: "POST" });
+    showToast("Telegram test message sent!", "ok");
+  } catch (err) {
+    showToast(`Telegram error: ${err.message}`, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Test Telegram";
+  }
+});
+
+// ---------- Auth ----------
+$("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = $("loginError");
+  errBox.classList.add("hidden");
+  try {
+    await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password: $("loginPassword").value }),
+    });
+    $("loginPassword").value = "";
+    $("loginOverlay").classList.add("hidden");
+    await bootstrapDashboard();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  }
+});
+
+$("btnLogout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  location.reload();
+});
+
 // ---------- SSE Stream & Bootstrap ----------
+let _es = null;
 function connectStream() {
-  const es = new EventSource("/api/stream");
-  es.onmessage = (ev) => {
+  if (_es) _es.close();
+  _es = new EventSource("/api/stream");
+  _es.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "status") renderStatus(msg.data);
@@ -275,24 +323,38 @@ function connectStream() {
       if (msg.type === "trade") prependTrade(msg.data);
     } catch (_) {}
   };
-  es.onerror = () => {
-    es.close();
+  _es.onerror = () => {
+    _es.close();
     setTimeout(connectStream, 3000);
   };
 }
 
+async function bootstrapDashboard() {
+  const [status, tradesData, logsData] = await Promise.all([
+    api("/api/status"),
+    api("/api/trades"),
+    api("/api/logs"),
+    loadConfig(),
+  ]);
+  renderStatus(status);
+  renderTrades(tradesData.trades);
+  $("logBox").innerHTML = "";
+  (logsData.logs || []).forEach(appendLog);
+  connectStream();
+}
+
 async function init() {
   try {
-    const [status, tradesData, logsData] = await Promise.all([
-      api("/api/status"),
-      api("/api/trades"),
-      api("/api/logs"),
-      loadConfig(),
-    ]);
-    renderStatus(status);
-    renderTrades(tradesData.trades);
-    (logsData.logs || []).forEach(appendLog);
-    connectStream();
+    const auth = await api("/api/auth/status");
+    if (auth.auth_enabled) {
+      $("btnLogout").classList.remove("hidden");
+    }
+    if (auth.auth_enabled && !auth.authenticated) {
+      $("loginOverlay").classList.remove("hidden");
+      $("loginPassword").focus();
+      return;
+    }
+    await bootstrapDashboard();
   } catch (err) {
     showToast(`Failed to connect to server: ${err.message}`, "err");
   }
