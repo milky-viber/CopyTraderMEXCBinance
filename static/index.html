@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MEXC → Binance Copy Trader</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">M→B</div>
+        <div>
+          <h1>MEXC → Binance Copy Trader</h1>
+          <p class="subtitle">Automated personal trade mirroring & arbitrage hedging</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="statusBadge" class="badge badge-stopped">STOPPED</span>
+        <button id="btnSimulate" class="btn btn-secondary" title="Run a safe fake trade to test the pipeline">
+          Test Trade
+        </button>
+        <button id="btnToggle" class="btn btn-primary">Start Copier</button>
+      </div>
+    </header>
+
+    <!-- Toast banner -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- KPI Cards -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">MEXC Balance</span>
+        <strong id="kpiMexcBal" class="kpi-value">—</strong>
+        <span id="kpiMexcSub" class="kpi-sub">API not checked</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Binance Balance</span>
+        <strong id="kpiBinanceBal" class="kpi-value">—</strong>
+        <span id="kpiBinanceSub" class="kpi-sub">API not checked</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Copied Trades</span>
+        <strong id="kpiCopied" class="kpi-value">0</strong>
+        <span id="kpiErrors" class="kpi-sub">0 errors · 0 skipped</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Avg Latency</span>
+        <strong id="kpiLatency" class="kpi-value">0 ms</strong>
+        <span id="kpiMode" class="kpi-sub">FUTURES · SAME · DRY RUN</span>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="dashboard">Dashboard</button>
+      <button class="tab" data-tab="settings">Settings & API Keys</button>
+      <button class="tab" data-tab="guide">Quick Start Guide</button>
+    </nav>
+
+    <!-- TAB 1: Dashboard -->
+    <main id="tab-dashboard" class="tab-panel active">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Copied Trades History</h2>
+          <button id="btnClearTrades" class="btn btn-ghost btn-sm">Clear History</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Pair</th>
+                <th>MEXC Trade</th>
+                <th>Binance Copy</th>
+                <th>Status</th>
+                <th>Latency</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody id="tradesBody">
+              <tr class="empty-row">
+                <td colspan="7">No trades yet. Configure your API keys or click "Test Trade" to see it in action.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Live Activity Log</h2>
+          <span class="muted">Real-time stream</span>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </main>
+
+    <!-- TAB 2: Settings -->
+    <main id="tab-settings" class="tab-panel">
+      <form id="settingsForm" class="settings-grid">
+        <!-- API Keys -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2>1. Exchange API Keys</h2>
+            <button type="button" id="btnTestConn" class="btn btn-secondary btn-sm">
+              Test Connections
+            </button>
+          </div>
+
+          <div class="alert alert-info">
+            Keys are stored locally in <code>data/config.json</code> and never sent anywhere except MEXC &amp; Binance.
+            <strong>Always disable Withdrawals</strong> when creating API keys.
+          </div>
+
+          <div class="form-group">
+            <label for="mexc_api_key">MEXC API Key <span class="hint">(Read-only is enough)</span></label>
+            <input id="mexc_api_key" type="text" placeholder="Enter MEXC API Key" autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label for="mexc_api_secret">MEXC API Secret</label>
+            <input id="mexc_api_secret" type="password" placeholder="Enter MEXC API Secret" autocomplete="off" />
+          </div>
+
+          <hr class="divider" />
+
+          <div class="form-group">
+            <label for="binance_api_key">Binance API Key <span class="hint">(Enable Spot/Futures Trading)</span></label>
+            <input id="binance_api_key" type="text" placeholder="Enter Binance API Key" autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label for="binance_api_secret">Binance API Secret</label>
+            <input id="binance_api_secret" type="password" placeholder="Enter Binance API Secret" autocomplete="off" />
+          </div>
+
+          <div id="connResult" class="conn-result hidden"></div>
+        </div>
+
+        <!-- Strategy & Risk -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2>2. Copy Strategy & Risk Controls</h2>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="market_type">Market Type</label>
+              <select id="market_type">
+                <option value="futures">Futures (USDT-M)</option>
+                <option value="spot">Spot</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="copy_direction">Copy Direction</label>
+              <select id="copy_direction">
+                <option value="same">Same Side (Buy → Buy)</option>
+                <option value="hedge">Opposite Side / Hedge (Buy → Sell)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="toggle-label">
+              <input id="dry_run" type="checkbox" checked />
+              <span><strong>Dry Run Mode (Simulation)</strong> — test safely without real Binance orders</span>
+            </label>
+          </div>
+
+          <div id="liveWarning" class="alert alert-danger hidden">
+            <strong>LIVE TRADING ENABLED:</strong> Real market orders will be placed on your Binance account!
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="volume_multiplier">Volume Multiplier <span class="hint">(1.0 = 100%)</span></label>
+              <input id="volume_multiplier" type="number" step="0.05" min="0.01" max="100" value="1.0" />
+            </div>
+            <div class="form-group">
+              <label for="leverage">Futures Leverage <span class="hint">(1–125x)</span></label>
+              <input id="leverage" type="number" step="1" min="1" max="125" value="5" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="min_order_usdt">Min Order (USDT)</label>
+              <input id="min_order_usdt" type="number" step="1" min="0" value="6" />
+            </div>
+            <div class="form-group">
+              <label for="max_order_usdt">Max Order Cap (USDT) <span class="hint">(0 = no cap)</span></label>
+              <input id="max_order_usdt" type="number" step="10" min="0" value="500" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="poll_interval_ms">Check Interval (ms) <span class="hint">(500–2000 recommended)</span></label>
+            <input id="poll_interval_ms" type="number" step="100" min="300" max="30000" value="1000" />
+          </div>
+        </div>
+
+        <!-- Symbols & Mapping -->
+        <div class="panel panel-wide">
+          <div class="panel-header">
+            <h2>3. Pairs & Symbol Mapping (Optional)</h2>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="watch_symbols">Watch Only These Pairs <span class="hint">(comma-separated, leave empty for auto-detect)</span></label>
+              <input id="watch_symbols" type="text" placeholder="e.g. BTC/USDT, ETH/USDT, SOL/USDT" />
+            </div>
+            <div class="form-group">
+              <label for="ignore_symbols">Ignore Pairs <span class="hint">(never copy these)</span></label>
+              <input id="ignore_symbols" type="text" placeholder="e.g. USDC/USDT, FDUSD/USDT" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="symbol_map">Custom Symbol Mapping <span class="hint">(one per line: MEXC_PAIR=BINANCE_PAIR)</span></label>
+            <textarea id="symbol_map" rows="4" placeholder="PEPE/USDT=1000PEPE/USDT&#10;SHIB/USDT=1000SHIB/USDT"></textarea>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Save Settings</button>
+          </div>
+        </div>
+      </form>
+    </main>
+
+    <!-- TAB 3: Quick Start Guide -->
+    <main id="tab-guide" class="tab-panel">
+      <div class="panel guide">
+        <h2>Quick Start Guide (4 Simple Steps)</h2>
+
+        <div class="guide-step">
+          <div class="step-num">1</div>
+          <div>
+            <h3>Create a Read-Only API Key on MEXC</h3>
+            <p>
+              Go to <strong>MEXC → Profile → API Management → Create API</strong>.
+              Enable <strong>Read / View</strong> permissions for Spot or Futures.
+              Do <strong>NOT</strong> enable withdrawals or transfers. Copy the API Key and Secret into the <em>Settings</em> tab.
+            </p>
+          </div>
+        </div>
+
+        <div class="guide-step">
+          <div class="step-num">2</div>
+          <div>
+            <h3>Create a Trading API Key on Binance</h3>
+            <p>
+              Go to <strong>Binance → API Management → Create API (System Generated)</strong>.
+              Enable <strong>Enable Reading</strong> and <strong>Enable Spot &amp; Margin Trading</strong> (or <strong>Enable Futures</strong>).
+              Keep <strong>Enable Withdrawals</strong> turned OFF. Restrict access to your server/home IP if possible.
+            </p>
+          </div>
+        </div>
+
+        <div class="guide-step">
+          <div class="step-num">3</div>
+          <div>
+            <h3>Test Safely in Dry Run Mode</h3>
+            <p>
+              Click <strong>Save Settings</strong>, then click <strong>Test Connections</strong> to verify both balances appear.
+              Keep <strong>Dry Run Mode</strong> checked and click <strong>Start Copier</strong>.
+              Make a small trade on MEXC (or press <strong>Test Trade</strong>) and watch it appear in the Dashboard table without spending real money on Binance.
+            </p>
+          </div>
+        </div>
+
+        <div class="guide-step">
+          <div class="step-num">4</div>
+          <div>
+            <h3>Switch to Live Trading</h3>
+            <p>
+              Once everything looks right, set a sensible <strong>Max Order Cap (USDT)</strong>, uncheck <strong>Dry Run Mode</strong>, save settings, and restart the copier.
+              For the lowest latency, run this tool on a VPS in Tokyo or Singapore.
+            </p>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
